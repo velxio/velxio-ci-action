@@ -34,7 +34,7 @@ PlatformIO, cargo); Velxio only runs it.
 | input | default | meaning |
 |---|---|---|
 | `token` | required | Velxio CI token |
-| `path` | `.` | project directory (velxio.toml / wokwi.toml + diagram.json) |
+| `path` | `.` | project directory (velxio.toml / wokwi.toml + diagram.json), relative to the workspace; `/`, `.` and empty mean the workspace itself |
 | `timeout` | `10000` | simulated-time budget in ms |
 | `expect_text` | | pass as soon as this appears on serial |
 | `fail_text` | | fail as soon as this appears on serial |
@@ -46,7 +46,23 @@ PlatformIO, cargo); Velxio only runs it.
 | `screenshot_part`, `screenshot_time`, `screenshot_file` | | take a screenshot of a part at a simulated time |
 | `timeout_exit_code` | `42` | exit code when the budget is reached (`0` to just collect serial for N ms) |
 | `server` | `https://velxio.dev` | Velxio server |
-| `cli_version` | `latest` | velxio-cli release tag |
+| `cli_version` | `latest` | velxio-cli release: `0.2.2`, `v0.2.2` or `latest` |
+
+Every file input (`scenario`, `serial_log_file`, `diagram_file`, `elf`,
+`firmware`, `screenshot_file`) is relative to `path`.
+
+## How the action runs velxio-cli
+
+- It starts velxio-cli in an empty directory of its own and names the
+  project as an argument, so nothing in your checkout (a `.env`, a
+  `bunfig.toml`) is read as the CLI's own configuration.
+- Inputs reach the script through the environment only: quotes, `$` and
+  backticks in `expect_text` or any other input are passed on as text.
+- The binary is checked against the release's `SHA256SUMS` on every run, a
+  cached copy included.
+- `latest` is found through the redirect of the GitHub releases page, which
+  does not count against the API's hourly limit; the GitHub API, with the
+  job's token, is the fallback.
 
 ## Outputs
 
