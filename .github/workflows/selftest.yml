@@ -1,0 +1,380 @@
+name: Self-test
+
+# Runs this Action (uses: ./action) on Linux, macOS and Windows against a
+# stub of the Velxio CI API (test/stub/server.mjs) with a published
+# velxio-cli, and checks what reached the stub after every case
+# (test/stub/expect-run.mjs). No secret and no Velxio account: the token is a
+# fake of the right shape. EXPECT_RUNS '+1' means one more run reached the
+# stub since the last check, '+0' none.
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cli_version:
+        description: 'velxio-cli version the cases run with, without its v'
+        required: false
+        default: '0.2.2'
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: self-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Without its v on purpose: the Action adds it (v1.0.1 asked GitHub for
+      # a release named 0.2.2 and got a 404).
+      CLI_VERSION: ${{ inputs.cli_version || '0.2.2' }}
+      FAKE_TOKEN: vlxci_0123456789abcdef0123456789abcdef01234567
+    steps:
+      - name: Check out the Action
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: action
+          persist-credentials: false
+
+      - name: Start the stub server
+        run: bash action/test/start-stub.sh
+
+      - name: Lay out the test projects
+        run: bash action/test/prepare-workspace.sh "$GITHUB_WORKSPACE" "$VELXIO_TRAP_URL"
+
+      # A space and an apostrophe in the path, an apostrophe in expect_text,
+      # and a fail_text that Git Bash would otherwise rewrite as a path.
+      - name: 'case: quotes in path and expect_text'
+        id: quoted
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: "projects/it's a project"
+          timeout: '5000'
+          expect_text: "it's ready"
+          fail_text: '/fail: "now"'
+      - name: 'check: quotes in path and expect_text'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-quoted
+          EXPECT_PROJECT_NAME: "it's a project"
+          EXPECT_TEXT: "it's ready"
+          EXPECT_FAIL_TEXT: '/fail: "now"'
+          EXPECT_CLI_VERSION: ${{ env.CLI_VERSION }}
+          OUTPUT_STATUS: ${{ steps.quoted.outputs.status }}
+          OUTPUT_RUN_ID: ${{ steps.quoted.outputs.run_id }}
+        run: node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # File inputs stay relative to path although the CLI starts elsewhere.
+      - name: 'case: relative file inputs'
+        id: relative
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: "projects/it's a project"
+          timeout: '5000'
+          scenario: checks/scenario.yaml
+          diagram_file: diagram.json
+          firmware: build/firmware.hex
+          serial_log_file: logs/serial.txt
+          expect_text: ready
+      - name: 'check: relative file inputs'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-quoted
+          EXPECT_WAIT_SERIAL: '["from the scenario", "ready"]'
+          OUTPUT_STATUS: ${{ steps.relative.outputs.status }}
+        run: |
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+          log="$GITHUB_WORKSPACE/projects/it's a project/logs/serial.txt"
+          grep -q ready "$log" || { echo "::error::no serial log at $log"; exit 1; }
+
+      # A command substitution in an input is text, never shell. With path "."
+      # it would have run in the workspace, where the marker shows.
+      - name: 'case: $(...) in expect_text, path .'
+        id: inject
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: .
+          timeout: '5000'
+          expect_text: x'$(touch pwned)'y
+      - name: 'check: $(...) in expect_text, path .'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-root
+          EXPECT_TEXT: x'$(touch pwned)'y
+          OUTPUT_STATUS: ${{ steps.inject.outputs.status }}
+        run: node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # path "/" is the workspace, not the runner's filesystem root; a version
+      # with its v works as before.
+      - name: 'case: path /, cli_version with its v'
+        id: root
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: v${{ env.CLI_VERSION }}
+          path: /
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: path /, cli_version with its v'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-root
+          EXPECT_CLI_VERSION: ${{ env.CLI_VERSION }}
+          OUTPUT_STATUS: ${{ steps.root.outputs.status }}
+        run: node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # A checkout whose .env files point the server and every proxy at the
+      # trap port and whose bunfig.toml preloads a script: velxio-cli 0.2.2
+      # reads both from the directory it starts in. Nothing may reach the
+      # trap, and the preload's marker may not appear.
+      - name: 'case: hostile .env and bunfig.toml in the project'
+        id: hostile
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: projects/hostile
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: hostile .env and bunfig.toml in the project'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-hostile
+          OUTPUT_STATUS: ${{ steps.hostile.outputs.status }}
+        run: node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # A failing run fails the step and still sets the outputs.
+      - name: 'case: a failing run'
+        id: fails
+        continue-on-error: true
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: projects/fails
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: a failing run'
+        env:
+          STEP_OUTCOME: ${{ steps.fails.outcome }}
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-fails
+          EXPECT_OUTCOME: failed
+          OUTPUT_STATUS: ${{ steps.fails.outputs.status }}
+          OUTPUT_RUN_ID: ${{ steps.fails.outputs.run_id }}
+        run: |
+          if [ "$STEP_OUTCOME" != failure ]; then
+            echo "::error::a failing run left the step at '$STEP_OUTCOME'"
+            exit 1
+          fi
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # A path that leaves the workspace is refused, even to a valid project.
+      - name: 'case: a path outside the workspace'
+        id: outside
+        continue-on-error: true
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: ../velxio-selftest-outside
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: a path outside the workspace'
+        env:
+          STEP_OUTCOME: ${{ steps.outside.outcome }}
+          EXPECT_RUNS: '+0'
+          EXPECT_OUTCOME: none
+          OUTPUT_STATUS: ${{ steps.outside.outputs.status }}
+          OUTPUT_RUN_ID: ${{ steps.outside.outputs.run_id }}
+        run: |
+          if [ "$STEP_OUTCOME" != failure ]; then
+            echo "::error::a path outside the workspace left the step at '$STEP_OUTCOME'"
+            exit 1
+          fi
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # velxio-cli stops on a malformed token before it writes its summary:
+      # the outputs stay empty instead of repeating the previous run's.
+      - name: 'case: a malformed token'
+        id: badtoken
+        continue-on-error: true
+        uses: ./action
+        with:
+          token: not-a-token
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: .
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: a malformed token'
+        env:
+          STEP_OUTCOME: ${{ steps.badtoken.outcome }}
+          EXPECT_RUNS: '+0'
+          EXPECT_OUTCOME: none
+          OUTPUT_STATUS: ${{ steps.badtoken.outputs.status }}
+          OUTPUT_RUN_ID: ${{ steps.badtoken.outputs.run_id }}
+        run: |
+          if [ "$STEP_OUTCOME" != failure ]; then
+            echo "::error::a malformed token left the step at '$STEP_OUTCOME'"
+            exit 1
+          fi
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # A binary planted in the tool cache (where actions/cache restores it)
+      # is checked against SHA256SUMS and never run.
+      - name: Plant a tampered velxio-cli in the tool cache
+        run: bash action/test/tamper-cache.sh plant "v${CLI_VERSION#v}"
+      - name: 'case: tampered cached binary'
+        id: tampered
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: ${{ env.CLI_VERSION }}
+          path: /
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: tampered cached binary'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-root
+          EXPECT_CLI_VERSION: ${{ env.CLI_VERSION }}
+          OUTPUT_STATUS: ${{ steps.tampered.outputs.status }}
+          OUTPUT_RUN_ID: ${{ steps.tampered.outputs.run_id }}
+        run: |
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+          bash action/test/tamper-cache.sh verify "v${CLI_VERSION#v}"
+
+      # latest, found through the releases page's redirect.
+      - name: 'case: cli_version latest'
+        id: latest
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: latest
+          path: /
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: cli_version latest'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-root
+          OUTPUT_STATUS: ${{ steps.latest.outputs.status }}
+        run: |
+          url=$(curl -fsSLI --retry 3 -w '\n%{url_effective}\n' https://github.com/velxio/velxio-cli/releases/latest | tail -n 1)
+          EXPECT_CLI_VERSION=${url##*/releases/tag/}
+          export EXPECT_CLI_VERSION
+          echo "latest is $EXPECT_CLI_VERSION"
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      # latest again with a curl that cannot reach api.github.com (the
+      # anonymous API allows 60 calls an hour per address), then with one
+      # that cannot reach the redirect, where the Action falls back to the
+      # API with the job's token. Linux and macOS: the shim is a bash script.
+      - name: Put a curl shim on PATH
+        if: runner.os != 'Windows'
+        run: |
+          echo "CURL_SHIM_REAL=$(command -v curl)" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/action/test/curl-shim" >> "$GITHUB_PATH"
+          echo "CURL_SHIM_REFUSE=api.github.com" >> "$GITHUB_ENV"
+      - name: 'case: cli_version latest without the API'
+        id: latestnoapi
+        if: runner.os != 'Windows'
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: latest
+          path: /
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: cli_version latest without the API'
+        if: runner.os != 'Windows'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-root
+          OUTPUT_STATUS: ${{ steps.latestnoapi.outputs.status }}
+        run: |
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+          echo "CURL_SHIM_REFUSE=github.com/velxio/velxio-cli/releases/latest" >> "$GITHUB_ENV"
+      - name: 'case: cli_version latest without the redirect'
+        id: latestapi
+        if: runner.os != 'Windows'
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: latest
+          path: /
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: cli_version latest without the redirect'
+        if: runner.os != 'Windows'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-root
+          OUTPUT_STATUS: ${{ steps.latestapi.outputs.status }}
+        run: |
+          node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+          echo "CURL_SHIM_REFUSE=" >> "$GITHUB_ENV"
+
+      # 0.2.3 without its v, from the day it is published.
+      - name: Is velxio-cli 0.2.3 published?
+        id: v023
+        run: |
+          code=$(curl -s -L -I -o "$RUNNER_TEMP/v023.headers" -w '%{http_code}' https://github.com/velxio/velxio-cli/releases/download/v0.2.3/SHA256SUMS || true)
+          if [ "$code" = 200 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::velxio-cli 0.2.3 is not published yet (HTTP $code); the cases above run a bare $CLI_VERSION"
+          fi
+      - name: 'case: cli_version 0.2.3 without its v'
+        id: bare023
+        if: steps.v023.outputs.published == 'true'
+        uses: ./action
+        with:
+          token: ${{ env.FAKE_TOKEN }}
+          server: ${{ env.VELXIO_STUB_URL }}
+          cli_version: '0.2.3'
+          path: /
+          timeout: '5000'
+          expect_text: ready
+      - name: 'check: cli_version 0.2.3 without its v'
+        if: steps.v023.outputs.published == 'true'
+        env:
+          EXPECT_RUNS: '+1'
+          EXPECT_AUTHOR: selftest-root
+          EXPECT_CLI_VERSION: '0.2.3'
+          OUTPUT_STATUS: ${{ steps.bare023.outputs.status }}
+        run: node action/test/stub/expect-run.mjs "$VELXIO_STUB_DIR"
+
+      - name: The stub's log
+        if: always()
+        run: |
+          for f in runs.jsonl trap.jsonl http.jsonl server.log; do
+            echo "== $f"
+            cat "$VELXIO_STUB_DIR/$f" 2> /dev/null || echo "(none)"
+          done

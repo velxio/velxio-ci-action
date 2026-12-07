@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# A curl that refuses any URL containing $CURL_SHIM_REFUSE (when it is set),
+# as if the host could not be reached, and otherwise runs the real curl
+# ($CURL_SHIM_REAL). Put on PATH by the self-test to show which address the
+# Action resolves `latest` through.
+for arg in "$@"; do
+  if [ -n "${CURL_SHIM_REFUSE:-}" ]; then
+    case "$arg" in
+      *"$CURL_SHIM_REFUSE"*)
+        echo "curl shim: refused $arg" >&2
+        exit 7
+        ;;
+    esac
+  fi
+done
+exec "$CURL_SHIM_REAL" "$@"
