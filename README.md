@@ -34,7 +34,7 @@ PlatformIO, cargo); Velxio only runs it.
 | input | default | meaning |
 |---|---|---|
 | `token` | required | Velxio CI token |
-| `path` | `.` | project directory (velxio.toml / wokwi.toml + diagram.json), relative to the workspace; `/`, `.` and empty mean the workspace itself |
+| `path` | `.` | project directory (velxio.toml / wokwi.toml + diagram.json), relative to the workspace; `/`, `.` and empty mean the workspace itself; an absolute path inside the workspace works too |
 | `timeout` | `10000` | simulated-time budget in ms |
 | `expect_text` | | pass as soon as this appears on serial |
 | `fail_text` | | fail as soon as this appears on serial |
@@ -59,10 +59,11 @@ Every file input (`scenario`, `serial_log_file`, `diagram_file`, `elf`,
 - Inputs reach the script through the environment only: quotes, `$` and
   backticks in `expect_text` or any other input are passed on as text.
 - The binary is checked against the release's `SHA256SUMS` on every run, a
-  cached copy included.
+  cached copy included, and runs from a directory under `RUNNER_TEMP` that
+  holds that checked copy alone; that directory is the one added to `PATH`.
 - `latest` is found through the redirect of the GitHub releases page, which
-  does not count against the API's hourly limit; the GitHub API, with the
-  job's token, is the fallback.
+  does not count against the API's hourly limit; the GitHub API is the
+  fallback, with the job's token on github.com and without it elsewhere.
 
 ## Outputs
 

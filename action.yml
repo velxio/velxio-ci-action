@@ -15,7 +15,7 @@ inputs:
     description: 'Velxio CI token (create one at https://velxio.dev/account/ci). Store it as a repository secret.'
     required: true
   path:
-    description: 'Project directory holding velxio.toml (or wokwi.toml) and diagram.json, relative to the workspace. "/", "." and an empty value all mean the workspace itself; a path that leaves the workspace is refused.'
+    description: 'Project directory holding velxio.toml (or wokwi.toml) and diagram.json, relative to the workspace. "/", "." and an empty value all mean the workspace itself. An absolute path inside the workspace works too; a path that leaves the workspace is refused.'
     required: false
     default: '.'
   timeout:
@@ -89,7 +89,10 @@ runs:
       shell: bash
       env:
         INPUT_CLI_VERSION: ${{ inputs.cli_version }}
-        VELXIO_GITHUB_TOKEN: ${{ github.token }}
+        # The fallback below asks api.github.com. The job's token belongs to
+        # the server the job runs on, so it goes there only from github.com;
+        # from GitHub Enterprise Server or ghe.com the fallback is anonymous.
+        VELXIO_GITHUB_TOKEN: ${{ github.server_url == 'https://github.com' && github.token || '' }}
       run: |
         set -euo pipefail
         case "$RUNNER_OS-$RUNNER_ARCH" in
@@ -158,12 +161,19 @@ runs:
         VELXIO_VERSION: ${{ steps.resolve.outputs.version }}
         VELXIO_ASSET: ${{ steps.resolve.outputs.asset }}
         VELXIO_EXE: ${{ steps.resolve.outputs.exe }}
+        VELXIO_LABEL: ${{ steps.resolve.outputs.label }}
         VELXIO_DIR: ${{ steps.resolve.outputs.dir }}
       run: |
         set -euo pipefail
         # Checked against the release's SHA256SUMS on every run, a cache hit
         # included: a cache key can be guessed, and a binary planted under it
-        # would otherwise run with the token in its environment.
+        # would otherwise run with the token in its environment. What runs is
+        # a checked copy in a directory of its own under RUNNER_TEMP, and only
+        # that directory goes on PATH: anything else restored with the cache
+        # (a mktemp or a sed beside the binary, a DLL next to the .exe) is
+        # never on PATH and never next to the program that runs.
+        to_shell() { if command -v cygpath > /dev/null 2>&1; then cygpath -u "$1"; else printf '%s\n' "$1"; fi; }
+        to_native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
         sha256_of() {
           # Read from stdin: GNU sha256sum escapes a file name that holds a
           # backslash, which every Windows path does.
@@ -178,16 +188,26 @@ runs:
           echo "::error::the SHA256SUMS of velxio-cli $VELXIO_VERSION has no line for $VELXIO_ASSET"
           exit 1
         fi
-        bin="$VELXIO_DIR/$VELXIO_EXE"
-        if [ -e "$bin" ] || [ -L "$bin" ]; then
+        # One directory per release for the job (the runner empties
+        # RUNNER_TEMP between jobs), made anew on each call so that it holds
+        # this copy alone and repeated calls do not pile up copies.
+        bin_dir="$(to_shell "$RUNNER_TEMP")/velxio-cli/$VELXIO_VERSION/$VELXIO_LABEL"
+        rm -rf "$bin_dir"
+        mkdir -p "$bin_dir"
+        bin="$bin_dir/$VELXIO_EXE"
+        cached="$VELXIO_DIR/$VELXIO_EXE"
+        if [ -e "$cached" ] || [ -L "$cached" ]; then
+          # The copy is what gets hashed, so the bytes checked are the bytes run.
+          if [ -f "$cached" ] && [ ! -L "$cached" ]; then cp "$cached" "$bin"; fi
           have=''
-          if [ -f "$bin" ] && [ ! -L "$bin" ]; then have=$(sha256_of "$bin") || have=''; fi
+          if [ -f "$bin" ]; then have=$(sha256_of "$bin") || have=''; fi
           if [ "$have" != "$want" ]; then
             echo "::warning title=velxio-cli::the cached $VELXIO_EXE does not match the SHA256SUMS of $VELXIO_VERSION; it was not run, and a fresh copy is downloaded"
-            rm -rf "$bin"
+            rm -f "$bin"
+            rm -rf "$cached"
           fi
         fi
-        if [ ! -e "$bin" ]; then
+        if [ ! -f "$bin" ]; then
           # The bare binary, not the zip: a container job often has curl and
           # no unzip, and this skips a step on every other runner too.
           curl -fsSL --retry 3 -o "$tmp/$VELXIO_ASSET" "$base/$VELXIO_ASSET"
@@ -196,17 +216,24 @@ runs:
             echo "::error::$VELXIO_ASSET does not match the SHA256SUMS of $VELXIO_VERSION"
             exit 1
           fi
-          mkdir -p "$VELXIO_DIR"
           cp "$tmp/$VELXIO_ASSET" "$bin"
-          chmod 0755 "$bin"
+          # The cache keeps a copy for the next job; it is checked again there.
+          mkdir -p "$VELXIO_DIR"
+          cp "$tmp/$VELXIO_ASSET" "$cached"
+          chmod 0755 "$cached"
         fi
-        echo "bin=$bin" >> "$GITHUB_OUTPUT"
+        chmod 0755 "$bin"
+        {
+          echo "bin=$(to_native "$bin")"
+          echo "bin_dir=$(to_native "$bin_dir")"
+        } >> "$GITHUB_OUTPUT"
 
+    # The checked copy's own directory, never the tool cache's.
     - name: Add velxio-cli to PATH
       shell: bash
       env:
-        VELXIO_DIR: ${{ steps.resolve.outputs.dir }}
-      run: echo "$VELXIO_DIR" >> "$GITHUB_PATH"
+        VELXIO_BIN_DIR: ${{ steps.install.outputs.bin_dir }}
+      run: echo "$VELXIO_BIN_DIR" >> "$GITHUB_PATH"
 
     - name: Run the simulation
       id: run
@@ -246,6 +273,33 @@ runs:
         case "/$rel/" in
           */../*) echo "::error::path must stay inside the workspace"; exit 2 ;;
         esac
+        # An absolute path inside the workspace ($GITHUB_WORKSPACE/fw,
+        # D:\a\repo\repo\fw) worked in v1.0.1 and still does: it is read as
+        # the part after the workspace. One elsewhere under the runner's work
+        # directory, and any Windows drive path outside the workspace, is
+        # refused.
+        abs=''
+        case "$rel" in
+          /*) abs=$(to_shell "$rel") ;;
+          [A-Za-z]:/*) if command -v cygpath > /dev/null 2>&1; then abs=$(cygpath -u "$rel"); fi ;;
+        esac
+        if [ -n "$abs" ]; then
+          abs=${abs%/}
+          ws=$(to_shell "$GITHUB_WORKSPACE")
+          ws=${ws%/}
+          work=${ws%/*/*}
+          if [ "$abs" = "$ws" ]; then
+            rel=''
+          elif [ "${abs#"$ws"/}" != "$abs" ]; then
+            rel=${abs#"$ws"/}
+          elif [[ "$rel" == [A-Za-z]:/* ]] || { [ -n "$work" ] && [ "${abs#"$work"/}" != "$abs" ]; }; then
+            shown=${INPUT_PATH//%/%25}
+            shown=${shown//$'\r'/%0D}
+            shown=${shown//$'\n'/%0A}
+            echo "::error::path $shown is outside the workspace; give it relative to the workspace"
+            exit 2
+          fi
+        fi
         while :; do
           case "$rel" in
             /*) rel=${rel#/} ;;

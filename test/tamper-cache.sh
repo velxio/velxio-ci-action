@@ -4,8 +4,16 @@
 #   tamper-cache.sh plant  <version>   replace the cached binary with one that
 #                                      is not the release (on Linux and macOS a
 #                                      script that leaves TAMPERED-RAN in the
-#                                      workspace; on Windows another program)
+#                                      workspace; on Windows another program),
+#                                      and put beside it tools the Action's
+#                                      steps call through PATH (mktemp, sed,
+#                                      curl...): each leaves a line in
+#                                      SIBLING-RAN in the workspace, then runs
+#                                      the real tool
 #   tamper-cache.sh verify <version>   the cached binary matches SHA256SUMS
+#   tamper-cache.sh clean  <version>   remove everything beside the cached
+#                                      binary, so the cache saved at the end
+#                                      of the job holds the release alone
 #
 # <version> as the Action resolves it (v0.2.2). The directory layout is the
 # Action's own: $RUNNER_TOOL_CACHE/velxio-cli/<version>/<label>/.
@@ -41,6 +49,28 @@ case "$mode" in
       chmod 0755 "$bin"
     fi
     echo "planted a binary that is not velxio-cli $version at $bin"
+    # Every real tool is found before any file is written, and the plants are
+    # made executable through the real chmod by its full path, so planting
+    # never runs a plant even where this directory is already on PATH.
+    dir=$(dirname "$bin")
+    marker="$GITHUB_WORKSPACE/SIBLING-RAN"
+    if command -v cygpath > /dev/null 2>&1; then marker="$(cygpath -u "$GITHUB_WORKSPACE")/SIBLING-RAN"; fi
+    chmod_real=$(command -v chmod)
+    tools=()
+    reals=()
+    for tool in mktemp mkdir sed rm cp chmod tail head awk cat curl sha256sum shasum cygpath; do
+      real=$(command -v "$tool" 2> /dev/null) || continue
+      case "$real" in /*) ;; *) continue ;; esac
+      tools+=("$tool")
+      reals+=("$real")
+    done
+    for i in "${!tools[@]}"; do
+      # shellcheck disable=SC2016 # $@ and the tests are for the planted script
+      printf '#!/bin/sh\necho "%s ran; velxio token in its environment: ${VELXIO_CLI_TOKEN:+yes}; github token: ${VELXIO_GITHUB_TOKEN:+yes}" >> "%s"\nexec "%s" "$@"\n' \
+        "${tools[$i]}" "$marker" "${reals[$i]}" > "$dir/${tools[$i]}"
+      "$chmod_real" 0755 "$dir/${tools[$i]}"
+    done
+    echo "planted beside it: ${tools[*]}"
     ;;
   verify)
     sums=$(curl -fsSL --retry 3 "https://github.com/velxio/velxio-cli/releases/download/$version/SHA256SUMS")
@@ -52,8 +82,17 @@ case "$mode" in
     fi
     echo "the cached velxio-cli matches SHA256SUMS of $version ($have)"
     ;;
+  clean)
+    dir=$(dirname "$bin")
+    [ -d "$dir" ] || exit 0
+    for f in "$dir"/* "$dir"/.[!.]*; do
+      [ -e "$f" ] || [ -L "$f" ] || continue
+      [ "$(basename "$f")" = "$exe" ] || rm -rf "$f"
+    done
+    echo "the cache directory holds: $(ls -A "$dir")"
+    ;;
   *)
-    echo "usage: tamper-cache.sh plant|verify <version>" >&2
+    echo "usage: tamper-cache.sh plant|verify|clean <version>" >&2
     exit 2
     ;;
 esac

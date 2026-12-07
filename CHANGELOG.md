@@ -9,20 +9,32 @@
 - velxio-cli runs from an empty directory under `RUNNER_TEMP` and is given
   the project as its argument. velxio-cli 0.2.2 and earlier load `.env`,
   `.env.local`, `.env.development` and `bunfig.toml` from the directory they
-  start in, so a checkout could send the run elsewhere through a proxy or run
-  its own code inside the CLI. Relative inputs (`scenario`,
+  start in, so a checkout's `bunfig.toml` could preload its own code into
+  the CLI, where the token is in the environment, and its `.env` files
+  reached the CLI's environment. Relative inputs (`scenario`,
   `serial_log_file`, `diagram_file`, `elf`, `firmware`, `screenshot_file`)
   still resolve against the project directory.
 - `path` is relative to the workspace: `/`, `.` and an empty value all mean
-  the workspace itself (in v1.0.1, `/` was the runner's filesystem root). A
-  path that leaves the workspace is refused.
+  the workspace itself (in v1.0.1, `/` was the runner's filesystem root). An
+  absolute path inside the workspace (`${{ github.workspace }}/firmware`)
+  works as in v1.0.1. A path that leaves the workspace is refused: one with
+  a `..` in it, an absolute path elsewhere under the runner's work
+  directory, and on Windows any drive path outside the workspace (v1.0.1
+  ran those).
 - `cli_version` accepts a version without its `v` (`0.2.2`, which was a 404
   in v1.0.1). `latest` is found through the redirect of the releases page,
   not the anonymous GitHub API (60 calls an hour per address, shared by
-  hosted runners); the API, with the job's token, is only the fallback.
+  hosted runners); the API is only the fallback. It gets the job's token
+  only when the job runs on github.com: from GitHub Enterprise Server or
+  ghe.com the token stays with its own server and the fallback is
+  anonymous.
 - The binary is checked against the release's `SHA256SUMS` on every run, a
   cache hit included. A cached binary that does not match is never run and
-  is replaced by a fresh, checked download.
+  is replaced by a fresh, checked download. What runs is a checked copy in
+  a directory of its own under `RUNNER_TEMP`, and that directory, not the
+  tool cache, is what goes on `PATH`: nothing else restored with the cache
+  (a `mktemp` or a `sed` beside the binary, a DLL next to the `.exe`) runs.
+  In v1.0.1 the cache directory went on `PATH` unchecked.
 - Runs are recorded as coming from the Action (`VELXIO_CLI_SOURCE=action`),
   not from a terminal.
 - The outputs come from this run's own summary file. A CLI that stops before

@@ -5,9 +5,16 @@
 #   <workspace>/projects/it's a project/   a space and an apostrophe, and a
 #                                     scenario under checks/
 #   <workspace>/projects/hostile/     a checkout that tries to take over the CLI:
-#                                     .env files pointing the server and every
-#                                     proxy at the stub's trap port, and a
-#                                     bunfig.toml preload that leaves a marker
+#                                     a bunfig.toml preload that leaves a
+#                                     marker and calls the stub's trap port,
+#                                     and .env files pointing the server and
+#                                     every proxy at the trap. The preload is
+#                                     what fails the case when the CLI starts
+#                                     here; with 0.2.2 the .env files alone
+#                                     change nothing (the Action sets every
+#                                     variable 0.2.2 reads, and the process
+#                                     environment wins), so they are a canary
+#                                     for a CLI that reads more
 #   <workspace>/projects/fails/       the stub ends this run as failed
 #   <workspace>/../velxio-selftest-outside/   a valid project outside the
 #                                     workspace, which `path` may not reach

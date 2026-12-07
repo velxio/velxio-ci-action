@@ -22,8 +22,8 @@
 //                        previous run's
 //
 // Always checked: the trap port was never reached, no plain HTTP request
-// reached the stub, and no marker file (pwned, PRELOAD-RAN, TAMPERED-RAN)
-// exists under GITHUB_WORKSPACE or RUNNER_TEMP.
+// reached the stub, and no marker file (pwned, PRELOAD-RAN, TAMPERED-RAN,
+// SIBLING-RAN) exists under GITHUB_WORKSPACE or RUNNER_TEMP.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -107,7 +107,7 @@ for (const t of trap) if (t.first_line) failures.push(`trap port received: ${t.f
 const stray = readLines('http.jsonl');
 check('plain HTTP requests to the stub', stray.length, 0);
 
-const MARKERS = new Set(['pwned', 'PRELOAD-RAN', 'TAMPERED-RAN']);
+const MARKERS = new Set(['pwned', 'PRELOAD-RAN', 'TAMPERED-RAN', 'SIBLING-RAN']);
 function findMarkers(root, depth, found) {
   if (depth < 0) return;
   let entries;
