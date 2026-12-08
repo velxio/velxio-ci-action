@@ -1,0 +1,3 @@
+# LF everywhere: the self-test runs test/*.sh with bash on Windows too, where
+# a checkout with core.autocrlf would otherwise hand bash CRLF scripts.
+* text=auto eol=lf

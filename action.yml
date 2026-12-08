@@ -15,7 +15,7 @@ inputs:
     description: 'Velxio CI token (create one at https://velxio.dev/account/ci). Store it as a repository secret.'
     required: true
   path:
-    description: 'Project directory holding velxio.toml (or wokwi.toml) and diagram.json.'
+    description: 'Project directory holding velxio.toml (or wokwi.toml) and diagram.json, relative to the workspace. "/", "." and an empty value all mean the workspace itself. An absolute path inside the workspace works too; a path that leaves the workspace is refused.'
     required: false
     default: '.'
   timeout:
@@ -60,7 +60,7 @@ inputs:
     required: false
     default: 'https://velxio.dev'
   cli_version:
-    description: 'velxio-cli release to install (a tag like v1.2.0, or latest).'
+    description: 'velxio-cli release to install: a version (0.2.2 or v0.2.2), or latest.'
     required: false
     default: 'latest'
 
@@ -81,31 +81,71 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    # No step below puts an input inside its script: every value arrives
+    # through `env:` and is read as "$VAR", so a quote or a $(...) in an input
+    # is text, never shell.
     - name: Resolve velxio-cli release
       id: resolve
       shell: bash
+      env:
+        INPUT_CLI_VERSION: ${{ inputs.cli_version }}
+        # The fallback below asks api.github.com. The job's token belongs to
+        # the server the job runs on, so it goes there only from github.com;
+        # from GitHub Enterprise Server or ghe.com the fallback is anonymous.
+        VELXIO_GITHUB_TOKEN: ${{ github.server_url == 'https://github.com' && github.token || '' }}
       run: |
         set -euo pipefail
-        case "${{ runner.os }}-${{ runner.arch }}" in
+        case "$RUNNER_OS-$RUNNER_ARCH" in
           Linux-X64)     label=Linux_64bit ;;
           Linux-ARM64)   label=Linux_ARM64 ;;
           macOS-X64)     label=macOS_64bit ;;
           macOS-ARM64)   label=macOS_ARM64 ;;
           Windows-X64)   label=Windows_64bit ;;
-          *) echo "::error::unsupported runner ${{ runner.os }}-${{ runner.arch }}"; exit 1 ;;
+          *) echo "::error::unsupported runner $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
         esac
-        version='${{ inputs.cli_version }}'
+        version=$INPUT_CLI_VERSION
         if [ "$version" = "latest" ]; then
-          # Resolve the tag so the cache key is stable and the SHA256SUMS
-          # we verify belongs to the same release as the zip.
-          version=$(curl -fsSL -H 'Accept: application/vnd.github+json' \
-            https://api.github.com/repos/velxio/velxio-cli/releases/latest | \
-            sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
+          # The releases page redirects to the latest tag. No API call: the
+          # anonymous API allows 60 requests an hour per address, and hosted
+          # runners share addresses.
+          url=$(curl -fsSLI --retry 3 -w '\n%{url_effective}\n' https://github.com/velxio/velxio-cli/releases/latest | tail -n 1) || url=''
+          case "$url" in
+            */releases/tag/*) version=${url##*/releases/tag/} ;;
+            *) version='' ;;
+          esac
+          if [ -z "$version" ]; then
+            # Fallback: the API, with the job's own token when there is one.
+            api=https://api.github.com/repos/velxio/velxio-cli/releases/latest
+            if [ -n "${VELXIO_GITHUB_TOKEN:-}" ]; then
+              json=$(printf 'Authorization: Bearer %s\n' "$VELXIO_GITHUB_TOKEN" | curl -fsSL --retry 3 -H @- -H 'Accept: application/vnd.github+json' "$api") || json=''
+            else
+              json=$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "$api") || json=''
+            fi
+            version=$(printf '%s\n' "$json" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+            version=${version%%$'\n'*}
+          fi
+          [ -n "$version" ] || { echo "::error::could not resolve the latest velxio-cli release"; exit 1; }
         fi
-        [ -n "$version" ] || { echo "::error::could not resolve the velxio-cli release"; exit 1; }
-        echo "version=$version" >> "$GITHUB_OUTPUT"
-        echo "label=$label" >> "$GITHUB_OUTPUT"
-        echo "dir=$RUNNER_TOOL_CACHE/velxio-cli/$version/$label" >> "$GITHUB_OUTPUT"
+        # Release tags carry a v; accept 0.2.2 as well as v0.2.2.
+        case "$version" in
+          v*) ;;
+          *) version="v$version" ;;
+        esac
+        if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+          echo "::error::cli_version must be latest or a release version such as 0.2.2 or v0.2.2"
+          exit 1
+        fi
+        case "$label" in
+          Windows_*) exe=velxio-cli.exe; asset="velxio-cli_${version}_${label}.exe" ;;
+          *)         exe=velxio-cli;     asset="velxio-cli_${version}_${label}" ;;
+        esac
+        {
+          echo "version=$version"
+          echo "label=$label"
+          echo "asset=$asset"
+          echo "exe=$exe"
+          echo "dir=$RUNNER_TOOL_CACHE/velxio-cli/$version/$label"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Cache velxio-cli
       id: cache
@@ -114,62 +154,202 @@ runs:
         path: ${{ steps.resolve.outputs.dir }}
         key: velxio-cli-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.label }}
 
-    - name: Install velxio-cli
-      if: steps.cache.outputs.cache-hit != 'true'
+    - name: Install and verify velxio-cli
+      id: install
       shell: bash
+      env:
+        VELXIO_VERSION: ${{ steps.resolve.outputs.version }}
+        VELXIO_ASSET: ${{ steps.resolve.outputs.asset }}
+        VELXIO_EXE: ${{ steps.resolve.outputs.exe }}
+        VELXIO_LABEL: ${{ steps.resolve.outputs.label }}
+        VELXIO_DIR: ${{ steps.resolve.outputs.dir }}
       run: |
         set -euo pipefail
-        version='${{ steps.resolve.outputs.version }}'
-        label='${{ steps.resolve.outputs.label }}'
-        dir='${{ steps.resolve.outputs.dir }}'
-        base="https://github.com/velxio/velxio-cli/releases/download/$version"
-        # The bare binary, not the zip: a container job often has curl and no
-        # unzip, and this skips a step on every other runner too.
-        case "$label" in Windows_*) asset="velxio-cli_${version}_${label}.exe" ;; *) asset="velxio-cli_${version}_${label}" ;; esac
+        # Checked against the release's SHA256SUMS on every run, a cache hit
+        # included: a cache key can be guessed, and a binary planted under it
+        # would otherwise run with the token in its environment. What runs is
+        # a checked copy in a directory of its own under RUNNER_TEMP, and only
+        # that directory goes on PATH: anything else restored with the cache
+        # (a mktemp or a sed beside the binary, a DLL next to the .exe) is
+        # never on PATH and never next to the program that runs.
+        to_shell() { if command -v cygpath > /dev/null 2>&1; then cygpath -u "$1"; else printf '%s\n' "$1"; fi; }
+        to_native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
+        sha256_of() {
+          # Read from stdin: GNU sha256sum escapes a file name that holds a
+          # backslash, which every Windows path does.
+          if command -v sha256sum > /dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | awk '{ print $1 }'
+        }
+        base="https://github.com/velxio/velxio-cli/releases/download/$VELXIO_VERSION"
         tmp=$(mktemp -d)
-        curl -fsSL -o "$tmp/$asset" "$base/$asset"
-        curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
-        (cd "$tmp" && grep " $asset\$" SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -))
-        mkdir -p "$dir"
-        case "$label" in Windows_*) cp "$tmp/$asset" "$dir/velxio-cli.exe" ;; *) install -m 0755 "$tmp/$asset" "$dir/velxio-cli" ;; esac
+        trap 'rm -rf "$tmp"' EXIT
+        curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
+        want=$(awk -v a="$VELXIO_ASSET" '$2 == a || $2 == "*" a { print $1; exit }' "$tmp/SHA256SUMS")
+        if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "::error::the SHA256SUMS of velxio-cli $VELXIO_VERSION has no line for $VELXIO_ASSET"
+          exit 1
+        fi
+        # One directory per release for the job (the runner empties
+        # RUNNER_TEMP between jobs), made anew on each call so that it holds
+        # this copy alone and repeated calls do not pile up copies.
+        bin_dir="$(to_shell "$RUNNER_TEMP")/velxio-cli/$VELXIO_VERSION/$VELXIO_LABEL"
+        rm -rf "$bin_dir"
+        mkdir -p "$bin_dir"
+        bin="$bin_dir/$VELXIO_EXE"
+        cached="$VELXIO_DIR/$VELXIO_EXE"
+        if [ -e "$cached" ] || [ -L "$cached" ]; then
+          # The copy is what gets hashed, so the bytes checked are the bytes run.
+          if [ -f "$cached" ] && [ ! -L "$cached" ]; then cp "$cached" "$bin"; fi
+          have=''
+          if [ -f "$bin" ]; then have=$(sha256_of "$bin") || have=''; fi
+          if [ "$have" != "$want" ]; then
+            echo "::warning title=velxio-cli::the cached $VELXIO_EXE does not match the SHA256SUMS of $VELXIO_VERSION; it was not run, and a fresh copy is downloaded"
+            rm -f "$bin"
+            rm -rf "$cached"
+          fi
+        fi
+        if [ ! -f "$bin" ]; then
+          # The bare binary, not the zip: a container job often has curl and
+          # no unzip, and this skips a step on every other runner too.
+          curl -fsSL --retry 3 -o "$tmp/$VELXIO_ASSET" "$base/$VELXIO_ASSET"
+          got=$(sha256_of "$tmp/$VELXIO_ASSET")
+          if [ "$got" != "$want" ]; then
+            echo "::error::$VELXIO_ASSET does not match the SHA256SUMS of $VELXIO_VERSION"
+            exit 1
+          fi
+          cp "$tmp/$VELXIO_ASSET" "$bin"
+          # The cache keeps a copy for the next job; it is checked again there.
+          mkdir -p "$VELXIO_DIR"
+          cp "$tmp/$VELXIO_ASSET" "$cached"
+          chmod 0755 "$cached"
+        fi
+        chmod 0755 "$bin"
+        {
+          echo "bin=$(to_native "$bin")"
+          echo "bin_dir=$(to_native "$bin_dir")"
+        } >> "$GITHUB_OUTPUT"
 
+    # The checked copy's own directory, never the tool cache's.
     - name: Add velxio-cli to PATH
       shell: bash
-      run: echo '${{ steps.resolve.outputs.dir }}' >> "$GITHUB_PATH"
+      env:
+        VELXIO_BIN_DIR: ${{ steps.install.outputs.bin_dir }}
+      run: echo "$VELXIO_BIN_DIR" >> "$GITHUB_PATH"
 
     - name: Run the simulation
       id: run
       shell: bash
-      working-directory: ${{ inputs.path }}
       env:
         VELXIO_CLI_TOKEN: ${{ inputs.token }}
         VELXIO_CLI_SERVER: ${{ inputs.server }}
-        VELXIO_CLI_SUMMARY_FILE: ${{ runner.temp }}/velxio-ci-summary.json
+        VELXIO_CLI_SOURCE: action
+        VELXIO_CLI_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_EXPECT_TEXT: ${{ inputs.expect_text }}
+        INPUT_FAIL_TEXT: ${{ inputs.fail_text }}
+        INPUT_SCENARIO: ${{ inputs.scenario }}
+        INPUT_SERIAL_LOG_FILE: ${{ inputs.serial_log_file }}
+        INPUT_DIAGRAM_FILE: ${{ inputs.diagram_file }}
+        INPUT_ELF: ${{ inputs.elf }}
+        INPUT_FIRMWARE: ${{ inputs.firmware }}
+        INPUT_SCREENSHOT_PART: ${{ inputs.screenshot_part }}
+        INPUT_SCREENSHOT_TIME: ${{ inputs.screenshot_time }}
+        INPUT_SCREENSHOT_FILE: ${{ inputs.screenshot_file }}
+        INPUT_TIMEOUT_EXIT_CODE: ${{ inputs.timeout_exit_code }}
+        # Git Bash on Windows rewrites arguments that look like POSIX paths
+        # before a Windows program gets them: an expect_text of "/ready" would
+        # reach velxio-cli as "C:/Program Files/Git/ready".
+        MSYS_NO_PATHCONV: '1'
+        MSYS2_ARG_CONV_EXCL: '*'
       run: |
         set -uo pipefail
-        args=(--timeout '${{ inputs.timeout }}')
-        [ -n '${{ inputs.expect_text }}' ]       && args+=(--expect-text '${{ inputs.expect_text }}')
-        [ -n '${{ inputs.fail_text }}' ]         && args+=(--fail-text '${{ inputs.fail_text }}')
-        [ -n '${{ inputs.scenario }}' ]          && args+=(--scenario '${{ inputs.scenario }}')
-        [ -n '${{ inputs.serial_log_file }}' ]   && args+=(--serial-log-file '${{ inputs.serial_log_file }}')
-        [ -n '${{ inputs.diagram_file }}' ]      && args+=(--diagram-file '${{ inputs.diagram_file }}')
-        [ -n '${{ inputs.elf }}' ]               && args+=(--elf '${{ inputs.elf }}')
-        [ -n '${{ inputs.firmware }}' ]          && args+=(--firmware '${{ inputs.firmware }}')
-        [ -n '${{ inputs.screenshot_part }}' ]   && args+=(--screenshot-part '${{ inputs.screenshot_part }}')
-        [ -n '${{ inputs.screenshot_time }}' ]   && args+=(--screenshot-time '${{ inputs.screenshot_time }}')
-        [ -n '${{ inputs.screenshot_file }}' ]   && args+=(--screenshot-file '${{ inputs.screenshot_file }}')
-        [ -n '${{ inputs.timeout_exit_code }}' ] && args+=(--timeout-exit-code '${{ inputs.timeout_exit_code }}')
+        # Windows: the shell wants /d/a/... paths, velxio-cli.exe wants D:\a\...
+        to_shell() { if command -v cygpath > /dev/null 2>&1; then cygpath -u "$1"; else printf '%s\n' "$1"; fi; }
+        to_native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
+
+        # `path` is relative to the workspace; "/", "." and "" are the
+        # workspace itself, as in other simulators' actions.
+        rel=${INPUT_PATH//\\//}
+        case "/$rel/" in
+          */../*) echo "::error::path must stay inside the workspace"; exit 2 ;;
+        esac
+        # An absolute path inside the workspace ($GITHUB_WORKSPACE/fw,
+        # D:\a\repo\repo\fw) worked in v1.0.1 and still does: it is read as
+        # the part after the workspace. One elsewhere under the runner's work
+        # directory, and any Windows drive path outside the workspace, is
+        # refused.
+        abs=''
+        case "$rel" in
+          /*) abs=$(to_shell "$rel") ;;
+          [A-Za-z]:/*) if command -v cygpath > /dev/null 2>&1; then abs=$(cygpath -u "$rel"); fi ;;
+        esac
+        if [ -n "$abs" ]; then
+          abs=${abs%/}
+          ws=$(to_shell "$GITHUB_WORKSPACE")
+          ws=${ws%/}
+          work=${ws%/*/*}
+          if [ "$abs" = "$ws" ]; then
+            rel=''
+          elif [ "${abs#"$ws"/}" != "$abs" ]; then
+            rel=${abs#"$ws"/}
+          elif [[ "$rel" == [A-Za-z]:/* ]] || { [ -n "$work" ] && [ "${abs#"$work"/}" != "$abs" ]; }; then
+            shown=${INPUT_PATH//%/%25}
+            shown=${shown//$'\r'/%0D}
+            shown=${shown//$'\n'/%0A}
+            echo "::error::path $shown is outside the workspace; give it relative to the workspace"
+            exit 2
+          fi
+        fi
+        while :; do
+          case "$rel" in
+            /*) rel=${rel#/} ;;
+            ./*) rel=${rel#./} ;;
+            */) rel=${rel%/} ;;
+            .) rel='' ;;
+            *) break ;;
+          esac
+        done
+        if [ -n "$rel" ]; then project="$GITHUB_WORKSPACE/$rel"; else project=$GITHUB_WORKSPACE; fi
+
+        # velxio-cli 0.2.2 and earlier load .env and bunfig.toml from the
+        # directory they start in, so the CLI starts in an empty directory of
+        # its own and is given the project as an argument. Relative inputs
+        # (scenario, files, firmware) still resolve against the project.
+        run_dir=$(mktemp -d "$(to_shell "$RUNNER_TEMP")/velxio-ci.XXXXXX")
+        mkdir "$run_dir/cwd"
+        summary="$run_dir/summary.json"
+        VELXIO_CLI_SUMMARY_FILE=$(to_native "$summary")
+        export VELXIO_CLI_SUMMARY_FILE
+
+        args=(run "--timeout=$INPUT_TIMEOUT")
+        add() { if [ -n "$2" ]; then args+=("$1=$2"); fi; }
+        add --expect-text "$INPUT_EXPECT_TEXT"
+        add --fail-text "$INPUT_FAIL_TEXT"
+        add --scenario "$INPUT_SCENARIO"
+        add --serial-log-file "$INPUT_SERIAL_LOG_FILE"
+        add --diagram-file "$INPUT_DIAGRAM_FILE"
+        add --elf "$INPUT_ELF"
+        add --firmware "$INPUT_FIRMWARE"
+        add --screenshot-part "$INPUT_SCREENSHOT_PART"
+        add --screenshot-time "$INPUT_SCREENSHOT_TIME"
+        add --screenshot-file "$INPUT_SCREENSHOT_FILE"
+        add --timeout-exit-code "$INPUT_TIMEOUT_EXIT_CODE"
+
         # GitHub runs `shell: bash` as `bash -e`, so a failing run would end the
-        # step on this line and skip the outputs below, the case a later step
-        # most needs them for. Capture the code instead of letting -e fire.
+        # step here and skip the outputs below, the case a later step most
+        # needs them for. Capture the code instead of letting -e fire.
         code=0
-        velxio-cli "${args[@]}" . || code=$?
+        (cd "$run_dir/cwd" && exec "$(to_shell "$VELXIO_CLI_BIN")" "${args[@]}" -- "$(to_native "$project")") || code=$?
+
         # The CLI writes a one-object summary when VELXIO_CLI_SUMMARY_FILE is
         # set; surface it as step outputs so a later step can link the run.
-        if [ -f "$VELXIO_CLI_SUMMARY_FILE" ]; then
+        # The file is this run's own: a CLI that stops before writing it
+        # leaves the outputs empty, not the previous run's.
+        if [ -f "$summary" ]; then
           for key in run_id run_url status sim_time_ms; do
-            val=$(sed -n "s/.*\"$key\": *\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" "$VELXIO_CLI_SUMMARY_FILE" | head -n1)
-            echo "$key=$val" >> "$GITHUB_OUTPUT"
+            val=$(sed -n "s/.*\"$key\": *\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" "$summary")
+            echo "$key=${val%%$'\n'*}" >> "$GITHUB_OUTPUT"
           done
         fi
-        exit $code
+        rm -rf "$run_dir"
+        exit "$code"
